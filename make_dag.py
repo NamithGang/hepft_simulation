@@ -36,16 +36,29 @@ class TaskDAG:
         # at each task's expected completion time
         # ─────────────────────────────────────────────
 
+        # Estimated finish time (EFT) of each task, built forward from the
+        # entry tasks: EFT = latest parent EFT + transfer + average run time.
+        # This is when the task is likely to be done and sending data to its
+        # children. (The static rank can't be used for this: it measures time
+        # from the task to the END of the workflow, via max over successors.)
+        eft = {}
+        for task_id in reversed(self._topological_sort()):   # parents first
+            task = self.nodes[task_id]
+            avg_comp = sum(task.comp_costs.values()) / len(task.comp_costs)
+            data_ready = max(
+                (eft[p] + self.edges[(p, task_id)] / avg_bw for p in task.parents),
+                default=0.0,
+            )
+            eft[task_id] = data_ready + avg_comp
+
         dynamic_ranks = {}
 
         for task_id in self._topological_sort():
             task = self.nodes[task_id]
             avg_comp = sum(task.comp_costs.values()) / len(task.comp_costs)
 
-            # use static rank as the estimated completion time for this task
-            # this tells us when this task is likely to be done and
-            # transferring data to its children
-            estimated_completion = static_ranks[task_id]
+            # predicted network when this task finishes and sends its output
+            estimated_completion = eft[task_id]
 
             # get the predicted network state at that completion time
             predicted_net = dynamic_network.pred_net_func(estimated_completion)

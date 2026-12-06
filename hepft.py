@@ -5,7 +5,7 @@ HEPFT scheduler: HEFT that plans around a predicted dynamic network.
 calc_hepft() runs the steps below; the building blocks live in
 hepft_helpers.py.
 
-  1. Rank tasks on a time-averaged network            (rank_tasks)
+  1. Rank tasks, using the predicted network          (rank_tasks)
   2. For each task, in rank order:
        a. compute when its input data would arrive on every processor, with
           communication costs that follow the changing bandwidth
@@ -21,7 +21,7 @@ Processor schedules are insertion-based, as in canonical HEFT.
 
 The three dynamic parts can be switched on and off separately
 (run_demo_toggle.py tests every combination):
-  dynamic_ranking  step 1   time-averaged network   vs  starting network
+  dynamic_ranking  step 1   predicted network (pass 2)  vs  starting network
   dynamic_comm     step 2a  comm_cost_integrated    vs  starting network's comm_cost
   dynamic_avail    step 2b  processors that join, stay up, output can leave
                             vs  starting processors, always up
@@ -61,8 +61,8 @@ def calc_hepft(
     If is_dynamic=True but no dynamic_net is given, it also runs static.
 
     Each part can also be set on its own; any left as None follows is_dynamic:
-      dynamic_ranking  rank tasks on the time-averaged network (True) or the
-                       starting network (False)
+      dynamic_ranking  rank tasks with compute_ranks' second pass on the
+                       predicted network (True) or the starting network (False)
       dynamic_comm     communication cost follows the changing bandwidth
                        (comm_cost_integrated) or uses the starting network
       dynamic_avail    use processors that join later, require the processor

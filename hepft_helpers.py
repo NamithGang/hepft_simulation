@@ -64,63 +64,16 @@ def rank_tasks(
     Return task IDs in scheduling order (highest upward rank first).
 
     Static  (is_dynamic=False): ranks are computed on `network`, as in HEFT.
-    Dynamic (is_dynamic=True):  ranks are computed on a time-weighted AVERAGE
-             of the snapshots covering [0, estimated makespan], so one unusual
-             snapshot can't distort the priority order.
-             - Every processor present at some point in the window is kept.
-             - Bandwidth is averaged over the whole window, so a link that
-               only exists part of the time counts as proportionally slower.
-             - Raises ValueError only if the window contains no processors.
+    Dynamic (is_dynamic=True):  `dynamic_net` is passed to
+             TaskDAG.compute_ranks, which runs both passes: a static rank on
+             `network`, then a rank that uses the predicted network's average
+             bandwidth at each task's estimated completion time.
     """
     if not is_dynamic or not dag.nodes:
         ranks = dag.compute_ranks(network)
-        return sorted(ranks, key=lambda t: ranks[t], reverse=True)
-
-    _require_dynamic_net(dynamic_net, "rank_tasks")
-
-    # Window end = largest static rank + one average task's run time
-    static_ranks = dag.compute_ranks(network)
-    avg_comp = sum(
-        sum(t.comp_costs.values()) / len(t.comp_costs) for t in dag.nodes.values()
-    ) / len(dag.nodes)
-    t_end = max(static_ranks.values()) + avg_comp
-
-    # Each snapshot lasts from its timestamp until the next one.
-    # Collect (weight, snapshot) for the part of each that falls in [0, t_end].
-    snaps    = sorted(dynamic_net.snapshots, key=lambda x: x[0])
-    segments = []
-    for i, (ts, snap) in enumerate(snaps):
-        next_ts = snaps[i + 1][0] if i + 1 < len(snaps) else INF
-        weight  = min(t_end, next_ts) - max(0.0, ts)
-        if weight > 0:
-            segments.append((weight, snap))
-
-    procs = set().union(*(s.processors for _, s in segments)) if segments else set()
-    if not procs:
-        raise ValueError(
-            f"No processor is present at any point in the ranking window [0, {t_end:.2f}]")
-
-    # Build the averaged network to rank on
-    total    = sum(w for w, _ in segments)
-    rank_net = NetworkGraph()
-    # Processor objects come from the latest segment that contains each one
-    rank_net.processors = {
-        p: next(s.processors[p] for _, s in reversed(segments) if p in s.processors)
-        for p in procs
-    }
-
-    if isinstance(segments[-1][1].bandwidth, (int, float)):
-        # Single bandwidth value for the whole network
-        rank_net.bandwidth = sum(w * s.bandwidth for w, s in segments) / total
     else:
-        # One bandwidth per link; a link missing from a segment adds 0 for it
-        weighted: dict[tuple, float] = {}
-        for w, s in segments:
-            for pair, bw in s.bandwidth.items():
-                weighted[pair] = weighted.get(pair, 0.0) + bw * w
-        rank_net.bandwidth = {pair: wb / total for pair, wb in weighted.items()}
-
-    ranks = dag.compute_ranks(rank_net)
+        _require_dynamic_net(dynamic_net, "rank_tasks")
+        ranks = dag.compute_ranks(network, dynamic_net)
     return sorted(ranks, key=lambda t: ranks[t], reverse=True)
 
 
