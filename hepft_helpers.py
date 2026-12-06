@@ -188,16 +188,24 @@ def output_can_leave(
     candidates:  set[int],
     dynamic_net: DynamicNetwork | None = None,
     is_dynamic:  bool                  = True,
+    *,
+    schedule:    dict[int, tuple[int, float, float]] | None = None,
 ) -> bool:
     """
     True if, when task_id finishes on proc_id at `finish`, its output can
     still be sent to its children.
 
     Static:  always True — HEFT has no such check; links never disappear.
-    Dynamic: for each child, the data must be able to reach at least one
-             processor that can run that child (has a run time for it and is
-             up at some point from `finish` on). Prevents a task's output from
-             being stranded on a processor that leaves.
+    Dynamic: for each child there must be at least one COMMON processor q
+             that can run the child (has a run time for it, is up at some
+             point from `finish` on) and that every input of the child can
+             reach: this task's output from proc_id, AND the output of every
+             other parent of the child that is already in `schedule`.
+             Parents not yet placed can't be checked here; if they later
+             can't reach q, the child's data_ready is inf on q and
+             choose_processor skips it.
+    schedule : {task_id: (proc, start, finish)} placed so far (optional;
+               without it only this task's own output is checked)
     """
     if not is_dynamic:
         return True
@@ -212,12 +220,23 @@ def output_can_leave(
             if t == INF:
                 return False
 
+    schedule = schedule or {}
     alive = {q for q in candidates if ever_up_from(q, finish)}
+
+    def reaches(src: int, q: int, size: float, send_time: float) -> bool:
+        return dynamic_net.comm_cost_integrated(src, q, size, send_time) != INF
+
     for child_id in dag.nodes[task_id].children:
-        size  = dag.edges[(task_id, child_id)]
-        costs = dag.nodes[child_id].comp_costs
-        if not any(q in costs and
-                   dynamic_net.comm_cost_integrated(proc_id, q, size, finish) != INF
+        child = dag.nodes[child_id]
+        # inputs whose source is known: this task + already-placed co-parents
+        inputs = [(proc_id, dag.edges[(task_id, child_id)], finish)]
+        for co_parent in child.parents:
+            if co_parent != task_id and co_parent in schedule:
+                co_proc, _, co_finish = schedule[co_parent]
+                inputs.append((co_proc, dag.edges[(co_parent, child_id)], co_finish))
+
+        if not any(q in child.comp_costs and
+                   all(reaches(src, q, size, t) for src, size, t in inputs)
                    for q in alive):
             return False
     return True

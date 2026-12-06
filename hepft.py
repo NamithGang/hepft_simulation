@@ -119,7 +119,8 @@ def calc_hepft(
             options,
             busy,
             lambda p, finish: output_can_leave(
-                dag, task_id, p, finish, candidates, dynamic_net, is_dynamic=dyn_avail),
+                dag, task_id, p, finish, candidates, dynamic_net,
+                is_dynamic=dyn_avail, schedule=schedule),
             dynamic_net,
             is_dynamic=dyn_avail)
 
