@@ -11,9 +11,12 @@ Tests HEPFT only, switching each of its three dynamic parts on and off:
                  static  = every starting processor, always up
 
 It runs eight configurations, from fully static to fully dynamic, on the same
-test cases as run_demo.py, and scores each by replaying its schedule on the
-real dynamic network (run_demo.simulate_on_dynamic). Problems are logged to
-run_toggle_issues.txt and the run continues.
+test cases as run_demo.py, and replays each schedule on the real dynamic
+network the way it was planned (run_demo.simulate_on_dynamic). Each is scored
+by its COMPLETION TIME: from the start of the frame until the last task
+finishes. Planned = how long it should have taken; Actual = how long it took
+on the real network. Problems are logged to run_toggle_issues.txt and the run
+continues.
 """
 from __future__ import annotations
 
@@ -27,7 +30,9 @@ from run_demo import (
     _plan,
     _log_replay_failures,
     simulate_on_dynamic,
-    _makespan,
+    frame_start,
+    completion_time,
+    _delay,
     _fmt,
     _mean_uptime,
     _improvement,
@@ -65,27 +70,27 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
     dag, network, dyn = tc['dag'], tc['network'], tc['dynamic_network']
     case = tc['name'].split(':')[0]
 
-    print(f"\n  {'Configuration':<18} {'R C A':<6} {'Planned':>10} {'Simulated':>10} {'Robustness':>11}")
-    print(f"  {'-'*59}")
+    fs = frame_start(dyn)
+    print(f"\n  Completion time = last finish - frame start (t={fs:g})")
+    print(f"\n  {'Configuration':<18} {'R C A':<6} {'Planned':>10} {'Actual':>10} "
+          f"{'Delay':>17} {'Late':>5} {'Lost':>8}")
+    print(f"  {'-'*79}")
 
-    results = {}
+    results, planned = {}, {}
     for label, rank, comm, avail in CONFIGS:
         sched = _plan(log, case, label, calc_hepft, dag, network,
                       dynamic_net=dyn, is_dynamic=True,
                       dynamic_ranking=rank, dynamic_comm=comm, dynamic_avail=avail)
 
-        reasons = {}
-        sim = simulate_on_dynamic(dag, dyn, sched, reasons)
+        reasons, st = {}, {}
+        sim = simulate_on_dynamic(dag, dyn, sched, reasons, st)
         _log_replay_failures(log, case, label, reasons)
 
-        ms_plan, ms_sim = _makespan(sched), _makespan(sim)
-        if ms_sim == INF:
-            rob = "FAILED"
-        else:
-            rob = f"{ms_sim / ms_plan:.4f}" if ms_plan > 0 else "nan"
+        ms_plan, ms_sim = completion_time(sched, fs), completion_time(sim, fs)
         print(f"  {label:<18} {_flags(rank, comm, avail):<6} "
-              f"{_fmt(ms_plan)} {_fmt(ms_sim)} {rob:>11}")
-        results[label] = ms_sim
+              f"{_fmt(ms_plan)} {_fmt(ms_sim)} {_delay(ms_plan, ms_sim)} "
+              f"{st['late_tasks']:>5} {st['lost_work']:>8.2f}")
+        results[label], planned[label] = ms_sim, ms_plan
 
     # Best configuration and how each compares with fully static HEPFT
     best = min(results.values())
@@ -96,11 +101,12 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
         print(f"\n  Best: {' = '.join(winners)}  ({best:.2f})")
 
     static_ms = results["Static HEPFT"]
-    print(f"\n  Improvement over static HEPFT (simulated makespan):")
+    print(f"\n  Improvement over static HEPFT (actual completion time):")
     for label, *_ in CONFIGS[1:]:
         print(f"    {label:<18} {_improvement(static_ms, results[label]):+7.2f}%")
 
-    summary_rows.append({'name': case, 'uptime': _mean_uptime(dyn, network), **results})
+    summary_rows.append({'name': case, 'uptime': _mean_uptime(dyn, network),
+                         'planned': planned, **results})
 
 
 # ── main ────────────────────────────────────────────────────────────────────
@@ -129,7 +135,7 @@ def main():
     labels = [c[0] for c in CONFIGS]
     codes  = [_flags(*c[1:]) for c in CONFIGS]
     print(f"\n{'='*(16 + 10 * len(labels))}")
-    print("  Cross-Case Summary  (simulated makespans, * = best per row)")
+    print("  Cross-Case Summary  (actual completion times, * = best per row)")
     print("  Columns are R C A: ranking, communication, availability (D = dynamic, S = static)")
     print(f"{'='*(16 + 10 * len(labels))}")
     print(f"  {'Case':<6} {'Uptime':>7} " + "".join(f"{c:>10}" for c in codes))
@@ -147,16 +153,31 @@ def main():
 
     # ── average improvement over static HEPFT, and how often each is best ──
     print(f"\n{'─'*72}")
-    print("  Average improvement over static HEPFT, and cases where each was best")
+    print("  Planned vs actual completion time, improvement over static HEPFT, and wins")
     print(f"{'─'*72}")
-    print(f"  {'Configuration':<18} {'R C A':<6} {'Avg improvement':>16} {'Best in':>9}")
+    print(f"  {'Configuration':<18} {'R C A':<6} {'Planned':>9} {'Actual':>9} "
+          f"{'Avg delay':>10} {'Avg improvement':>16} {'Best in':>9}")
     for (label, *flags), code in zip(CONFIGS, codes):
         imps = [_improvement(r["Static HEPFT"], r[label]) for r in summary_rows]
         imps = [p for p in imps if p == p]                       # skip failed runs (nan)
         avg  = f"{sum(imps) / len(imps):+.2f}%" if imps else "n/a"
         wins = sum(1 for r in summary_rows
                    if r[label] != INF and abs(r[label] - min(r[l] for l in labels)) < 1e-6)
-        print(f"  {label:<18} {code:<6} {avg:>16} {wins:>6}/{len(summary_rows)}")
+        ok = [r for r in summary_rows
+              if r[label] != INF and r['planned'][label] not in (INF, 0)]
+        if ok:
+            plan  = f"{sum(r['planned'][label] for r in ok) / len(ok):9.2f}"
+            real  = f"{sum(r[label] for r in ok) / len(ok):9.2f}"
+            delay = sum((r[label] - r['planned'][label]) / r['planned'][label] * 100
+                        for r in ok) / len(ok)
+            delay = f"{delay:+9.1f}%"
+        else:
+            plan = real = f"{'n/a':>9}"
+            delay = f"{'n/a':>10}"
+        print(f"  {label:<18} {code:<6} {plan} {real} {delay} {avg:>16} "
+              f"{wins:>6}/{len(summary_rows)}")
+    print("\n  Planned / Actual = average completion time; "
+          "Avg delay = how much later than planned it finished")
 
 
 if __name__ == "__main__":

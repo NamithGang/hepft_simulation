@@ -69,8 +69,13 @@ def _log_replay_failures(log: IssueLog, case: str, algorithm: str,
 
 # ── simulation helpers ──────────────────────────────────────────────────────
 #
-# simulate_on_dynamic uses the SAME rules as simulate_reactive, so every
+# simulate_on_dynamic replays a PLANNED schedule on the real network the way
+# it was planned, using the same rules as simulate_reactive so every
 # algorithm is scored the same way:
+#   * every task stays on its planned processor, and each processor runs its
+#     tasks in planned order
+#   * a task never starts before its PLANNED start time; it starts later if
+#     its input data hasn't arrived or its processor is busy or down
 #   * communication cost = dynamic_net.comm_cost_integrated(), measured from
 #     the parent's actual finish time
 #   * a processor must be up for a task's whole run [start, finish)
@@ -79,11 +84,15 @@ def _log_replay_failures(log: IssueLog, case: str, algorithm: str,
 #         when it is back
 #   * a task that can never run (processor never returns, or its input data
 #     can never reach it) FAILS, and so do its descendants; a failed task is
-#     recorded as (proc, inf, inf), which makes the makespan inf
+#     recorded as (proc, inf, inf), which makes the completion time inf
 #
 # The one difference is what a static schedule cannot do: it keeps every
 # task on its planned processor, in planned order. simulate_reactive can move
 # killed tasks and re-run lost outputs — that is its advantage.
+#
+# COMPLETION TIME (completion_time) = finish of the last task - start of the
+# frame. The frame starts at the dynamic network's first timestamp, when the
+# workflow is released, so idle time at the start counts.
 
 def _proc_up(dynamic_net, proc_id, t):
     return dynamic_net.pred_net_func(t).has_processor(proc_id)
@@ -109,7 +118,7 @@ def _first_drop(dynamic_net, proc_id, start, finish):
             return t
 
 
-def simulate_on_dynamic(dag, dynamic_net, schedule, reasons=None):
+def simulate_on_dynamic(dag, dynamic_net, schedule, reasons=None, stats=None):
     """
     Re-play a *planned* schedule against the true dynamic network and return
     the actual start/finish times.
@@ -118,9 +127,15 @@ def simulate_on_dynamic(dag, dynamic_net, schedule, reasons=None):
     returns : {task_id: (proc_id, actual_start, actual_finish)}
               failed tasks are (proc_id, inf, inf)
     reasons : optional dict, filled with {task_id: why it failed}
+    stats   : optional dict, filled with
+              'lost_work' : run time thrown away when a processor dropped
+              'late_tasks': tasks that finished later than planned
     """
     if reasons is None:
         reasons = {}
+    if stats is None:
+        stats = {}
+    stats['lost_work'], stats['late_tasks'] = 0.0, 0
     if not schedule:
         return {}
     ordered = sorted(schedule.items(), key=lambda item: item[1][1])
@@ -128,8 +143,9 @@ def simulate_on_dynamic(dag, dynamic_net, schedule, reasons=None):
     actual         = {}
     proc_available = {}
 
-    for task_id, (proc_id, _, _) in ordered:
-        ready_time = proc_available.get(proc_id, 0.0)
+    for task_id, (proc_id, planned_start, planned_finish) in ordered:
+        # never before the planned start, nor while the processor is busy
+        ready_time = max(planned_start, proc_available.get(proc_id, 0.0))
 
         for parent_id in dag.nodes[task_id].parents:
             parent_proc, _, parent_finish = actual[parent_id]
@@ -157,24 +173,47 @@ def simulate_on_dynamic(dag, dynamic_net, schedule, reasons=None):
             drop = _first_drop(dynamic_net, proc_id, start, start + duration)
             if drop is None:
                 break                                         # ran to completion
-            start = drop                                      # lost work, retry
+            stats['lost_work'] += drop - start                # work thrown away
+            start = drop                                      # retry
 
         if start == INF:
             reasons.setdefault(task_id, f"P{proc_id + 1} is never up long enough "
                                         f"to run it (needs {duration:.2f})")
             actual[task_id] = (proc_id, INF, INF)
+            stats['late_tasks'] += 1
             continue
 
         actual[task_id]         = (proc_id, start, start + duration)
         proc_available[proc_id] = start + duration
+        if start + duration > planned_finish + 1e-9:
+            stats['late_tasks'] += 1
 
     return actual
 
 
-def _makespan(schedule: dict) -> float:
+def frame_start(dynamic_net) -> float:
+    """Start of the frame: the dynamic network's first timestamp."""
+    return dynamic_net.timestamps[0] if dynamic_net and dynamic_net.timestamps else 0.0
+
+
+def completion_time(schedule: dict, start: float = 0.0) -> float:
+    """Time from the start of the frame until the last task finishes."""
     if not schedule:
-        return float('inf')
-    return max(v[2] for v in schedule.values())
+        return INF
+    return max(v[2] for v in schedule.values()) - start
+
+
+def _makespan(schedule: dict, start: float = 0.0) -> float:
+    """Kept for older callers: same as completion_time."""
+    return completion_time(schedule, start)
+
+
+def _delay(planned: float, actual: float) -> str:
+    """Actual - planned completion time, with % of planned."""
+    if planned == INF or actual == INF:
+        return f"{'FAILED':>17}"
+    pct = (actual - planned) / planned * 100 if planned > 0 else float('nan')
+    return f"{actual - planned:8.2f} {pct:+7.1f}%"
 
 
 # ── auxiliary metrics ───────────────────────────────────────────────────────
@@ -251,11 +290,15 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
                                 dynamic_net=dyn, is_dynamic=True)
     sched_reactive      = _plan(log, case, "Reactive",      simulate_reactive, dag, network, dyn)
 
-    # ── simulate planned schedules on the real dynamic network ─────────
+    # ── replay planned schedules on the real dynamic network ───────────
+    fs    = frame_start(dyn)
+    stats = {}
+
     def _replay(name, sched):
-        reasons = {}
-        sim = simulate_on_dynamic(dag, dyn, sched, reasons)
+        reasons, st = {}, {}
+        sim = simulate_on_dynamic(dag, dyn, sched, reasons, st)
         _log_replay_failures(log, case, name, reasons)
+        stats[name] = st
         return sim
 
     sim_heft         = _replay("HEFT",          sched_heft)
@@ -263,47 +306,40 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
     sim_hepftDynamic = _replay("HEPFT Dynamic", sched_hepftDynamic)
     sim_reactive     = sched_reactive   # reactive is already "actual"
 
-    ms_plan_heft         = _makespan(sched_heft)
-    ms_plan_hepftStatic  = _makespan(sched_hepftStatic)
-    ms_plan_hepftDynamic = _makespan(sched_hepftDynamic)
+    # completion time = last finish - start of the frame
+    ms_plan_heft         = completion_time(sched_heft,         fs)
+    ms_plan_hepftStatic  = completion_time(sched_hepftStatic,  fs)
+    ms_plan_hepftDynamic = completion_time(sched_hepftDynamic, fs)
 
-    ms_sim_heft         = _makespan(sim_heft)
-    ms_sim_hepftStatic  = _makespan(sim_hepftStatic)
-    ms_sim_hepftDynamic = _makespan(sim_hepftDynamic)
-    ms_sim_reactive     = _makespan(sim_reactive)
+    ms_sim_heft         = completion_time(sim_heft,         fs)
+    ms_sim_hepftStatic  = completion_time(sim_hepftStatic,  fs)
+    ms_sim_hepftDynamic = completion_time(sim_hepftDynamic, fs)
+    ms_sim_reactive     = completion_time(sim_reactive,     fs)
 
-    # ── planned makespans ──────────────────────────────────────────────
-    print(f"\n{'─'*65}")
-    print("  Planned makespans")
-    print(f"{'─'*65}")
-    print(f"  {'Algorithm':<16} {'Planned':>10}")
-    print(f"  {'-'*28}")
-    print(f"  {'HEFT':<16} {_fmt(ms_plan_heft)}")
-    print(f"  {'HEPFT Static':<16} {_fmt(ms_plan_hepftStatic)}")
-    print(f"  {'HEPFT Dynamic':<16} {_fmt(ms_plan_hepftDynamic)}")
-    print(f"  {'Reactive':<16} {'(n/a)':>10}")
-
-    # ── simulated makespans ────────────────────────────────────────────
-    print(f"\n{'─'*65}")
-    print("  Simulated makespans (real dynamic network)")
-    print(f"{'─'*65}")
-    print(f"  {'Algorithm':<16} {'Simulated':>10}  {'Robustness':>10}")
-    print(f"  {'-'*38}")
+    # ── planned vs actual completion time ──────────────────────────────
+    print(f"\n{'─'*76}")
+    print(f"  Completion time (last finish - frame start t={fs:g})")
+    print("  Planned = how long it should have taken; Actual = replayed on the real network")
+    print(f"{'─'*76}")
+    print(f"  {'Algorithm':<16} {'Planned':>10} {'Actual':>10} {'Delay':>17} "
+          f"{'Late':>5} {'Lost':>8}")
+    print(f"  {'-'*72}")
 
     def _row(name, ms_sim, ms_plan=None):
-        # robustness = simulated / planned (1.0 = ran exactly as planned)
-        if ms_plan is None:
-            rob_str = "n/a"
-        elif ms_sim == INF:
-            rob_str = "FAILED"
-        else:
-            rob_str = f"{ms_sim / ms_plan:.4f}" if ms_plan > 0 else "nan"
-        print(f"  {name:<16} {_fmt(ms_sim)}  {rob_str:>10}")
+        if ms_plan is None:                       # reactive: no plan to compare
+            print(f"  {name:<16} {'(n/a)':>10} {_fmt(ms_sim)} {'n/a':>17} "
+                  f"{'':>5} {'':>8}")
+            return
+        st = stats.get(name, {})
+        print(f"  {name:<16} {_fmt(ms_plan)} {_fmt(ms_sim)} {_delay(ms_plan, ms_sim)} "
+              f"{st.get('late_tasks', 0):>5} {st.get('lost_work', 0.0):>8.2f}")
 
     _row("HEFT",          ms_sim_heft,         ms_plan_heft)
     _row("HEPFT Static",  ms_sim_hepftStatic,  ms_plan_hepftStatic)
     _row("HEPFT Dynamic", ms_sim_hepftDynamic, ms_plan_hepftDynamic)
     _row("Reactive",      ms_sim_reactive)
+    print("\n  Late = tasks that finished later than planned; "
+          "Lost = run time thrown away by processor drops")
 
     # ── winner ─────────────────────────────────────────────────────────
     candidates = {
@@ -357,6 +393,9 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
         'hepft_static':   ms_sim_hepftStatic,
         'hepft_dynamic':  ms_sim_hepftDynamic,
         'reactive':       ms_sim_reactive,
+        'planned': {'heft':          ms_plan_heft,
+                    'hepft_static':  ms_plan_hepftStatic,
+                    'hepft_dynamic': ms_plan_hepftDynamic},
     })
 
 
@@ -386,7 +425,7 @@ def main():
     # ── cross-case summary ──────────────────────────────────────────────────
     if len(summary_rows) > 1:
         print(f"\n{'='*86}")
-        print("  Cross-Case Summary  (simulated makespans, * = best per row)")
+        print("  Cross-Case Summary  (actual completion times, * = best per row)")
         print(f"{'='*86}")
         print(
             f"  {'Test Case':<38} {'Uptime':>7} "
@@ -403,6 +442,27 @@ def main():
             print(f"  {r['name']:<38} {r['uptime']:7.1f} "
                   f"{fmt(r['heft'])}{fmt(r['hepft_static'])} "
                   f"{fmt(r['hepft_dynamic'])}{fmt(r['reactive'])}")
+
+        # Planned vs actual completion time, averaged over cases
+        print(f"\n{'─'*65}")
+        print("  Planned vs actual completion time, averaged over cases")
+        print(f"{'─'*65}")
+        print(f"  {'Algorithm':<16} {'Planned':>10} {'Actual':>10} {'Avg delay':>10}")
+        for label, key in [("HEFT",          "heft"),
+                           ("HEPFT Static",  "hepft_static"),
+                           ("HEPFT Dynamic", "hepft_dynamic")]:
+            ok = [r for r in summary_rows
+                  if r[key] != INF and r['planned'][key] not in (INF, 0)]
+            if not ok:
+                print(f"  {label:<16} {'n/a':>10} {'n/a':>10} {'n/a':>10}")
+                continue
+            plan  = sum(r['planned'][key] for r in ok) / len(ok)
+            real  = sum(r[key] for r in ok) / len(ok)
+            delay = sum((r[key] - r['planned'][key]) / r['planned'][key] * 100
+                        for r in ok) / len(ok)
+            print(f"  {label:<16} {plan:10.2f} {real:10.2f} {delay:+9.1f}%")
+        print(f"  {'Reactive':<16} {'(n/a)':>10} "
+              f"{sum(r['reactive'] for r in summary_rows if r['reactive'] != INF) / max(1, sum(r['reactive'] != INF for r in summary_rows)):10.2f} {'n/a':>10}")
 
         # Trend: improvement over HEFT vs volatility.
         # Uptime per up-period is LOWER for MORE volatile networks, so sort
