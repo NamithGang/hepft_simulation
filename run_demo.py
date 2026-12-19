@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from make_dag import TaskDAG, Task
 from make_network import NetworkGraph, Processor
 from demo import create_dag, create_network, create_dynamic_network

@@ -5,6 +5,8 @@ which holds the last snapshot forever (review issue 6).
 
 Run with:  pytest test_dynamic_network.py -q
 """
+from __future__ import annotations
+
 import random
 
 from make_network    import NetworkGraph, Processor

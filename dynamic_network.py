@@ -1,4 +1,6 @@
 # dynamic_network.py
+from __future__ import annotations
+
 import bisect
 from typing import Optional
 from make_network import NetworkGraph
