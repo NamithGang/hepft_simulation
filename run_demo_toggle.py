@@ -36,6 +36,7 @@ from run_demo import (
     _fmt,
     _mean_uptime,
     _improvement,
+    _uptime_horizon,
 )
 
 ISSUE_LOG = "run_toggle_issues.txt"
@@ -105,7 +106,9 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
     for label, *_ in CONFIGS[1:]:
         print(f"    {label:<18} {_improvement(static_ms, results[label]):+7.2f}%")
 
-    summary_rows.append({'name': case, 'uptime': _mean_uptime(dyn, network),
+    summary_rows.append({'name': case,
+                         'uptime': _mean_uptime(dyn, network,
+                                                _uptime_horizon(dyn, *results.values())),
                          'planned': planned, **results})
 
 

@@ -18,8 +18,8 @@ can change the result.
                       network
 
 Each configuration's schedule is replayed on the real dynamic network the
-way it was planned (simulate_execution: a task never starts before its
-planned start), and its COMPLETION TIME is measured from the start of the
+way it was planned (run_demo.simulate_on_dynamic: a task never starts
+before its planned start), and its COMPLETION TIME is measured from the start of the
 frame (t = 0, when the workflow is released) until the last task finishes.
 Problems are logged to compete_issues.txt and the run continues.
 
@@ -49,6 +49,11 @@ from run_demo import (
     _fmt,
     _mean_uptime,
     _improvement,
+    _uptime_horizon,
+    simulate_on_dynamic,
+    frame_start,
+    completion_time,
+    _delay,
 )
 from run_demo_toggle import CONFIGS, _flags
 
@@ -217,119 +222,12 @@ def get_test_cases() -> list[dict]:
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# Execution replay and completion time
+# Competition measure
 # ═════════════════════════════════════════════════════════════════════════════
 #
-# simulate_execution runs a planned schedule on the real dynamic network the
-# way it was planned:
-#   * every task stays on its planned processor, and each processor runs its
-#     tasks in planned order
-#   * a task never starts before its PLANNED start time; it starts later if
-#     its input data hasn't arrived (comm_cost_integrated, from the parent's
-#     actual finish) or its processor is still busy or down
-#   * if the processor drops partway through, the work is lost and the task
-#     restarts from scratch when the processor is back
-#   * a task that can never run fails, and so do its descendants; failed
-#     tasks are (proc, inf, inf)
-#
-# Completion time = finish of the last task - start of the frame. The frame
-# starts at the dynamic network's first timestamp (t = 0 here), which is when
-# the workflow is released. Idle time at the start counts, because the
-# workflow is waiting.
-
-def _proc_up(dyn, proc, t):
-    return dyn.pred_net_func(t).has_processor(proc)
-
-
-def _next_up(dyn, proc, t):
-    """Earliest time >= t at which proc is present (inf if never)."""
-    while not _proc_up(dyn, proc, t):
-        t = dyn.next_snapshot_time(t)
-        if t == INF:
-            return INF
-    return t
-
-
-def _first_drop(dyn, proc, start, finish):
-    """First time in (start, finish) at which proc disappears, else None."""
-    t = start
-    while True:
-        t = dyn.next_snapshot_time(t)
-        if t == INF or t >= finish:
-            return None
-        if not _proc_up(dyn, proc, t):
-            return t
-
-
-def simulate_execution(dag: TaskDAG, dyn: DynamicNetwork, schedule: dict,
-                       reasons: dict | None = None):
-    """
-    Replay a planned schedule on the real network.
-
-    schedule : {task: (proc, planned_start, planned_finish)}
-    returns  : (actual, lost_work)
-               actual    = {task: (proc, actual_start, actual_finish)}
-               lost_work = total run time thrown away by processor drops
-    reasons  : optional dict, filled with {task: why it failed}
-    """
-    if reasons is None:
-        reasons = {}
-    if not schedule:
-        return {}, 0.0
-
-    actual, proc_free, lost = {}, {}, 0.0
-    for task, (proc, planned_start, _) in sorted(schedule.items(),
-                                                 key=lambda kv: kv[1][1]):
-        ready = max(planned_start, proc_free.get(proc, 0.0))
-        for parent in dag.nodes[task].parents:
-            p_proc, _, p_fin = actual[parent]
-            if p_fin == INF:
-                reasons[task] = f"parent T{parent} failed"
-                ready = INF
-                break
-            comm = dyn.comm_cost_integrated(p_proc, proc,
-                                            dag.edges[(parent, task)], p_fin)
-            if comm == INF:
-                reasons[task] = (f"data from T{parent} can never reach "
-                                 f"P{proc + 1}")
-                ready = INF
-                break
-            ready = max(ready, p_fin + comm)
-
-        duration = dag.nodes[task].comp_costs[proc]
-        start = ready
-        while start != INF:
-            start = _next_up(dyn, proc, start)              # wait if down
-            if start == INF:
-                break
-            drop = _first_drop(dyn, proc, start, start + duration)
-            if drop is None:
-                break                                        # ran to completion
-            lost += drop - start                             # work thrown away
-            start = drop
-
-        if start == INF:
-            reasons.setdefault(task, f"P{proc + 1} is never up long enough "
-                                     f"to run it (needs {duration:.2f})")
-            actual[task] = (proc, INF, INF)
-            continue
-        actual[task] = (proc, start, start + duration)
-        proc_free[proc] = start + duration
-
-    return actual, lost
-
-
-def completion_time(schedule: dict, frame_start: float = 0.0) -> float:
-    """Time from the start of the frame until the last task finishes."""
-    if not schedule:
-        return INF
-    return max(f for _, _, f in schedule.values()) - frame_start
-
-
-def _late_tasks(planned: dict, actual: dict) -> int:
-    """Tasks that finished later than planned (or failed)."""
-    return sum(1 for t in planned if actual[t][2] > planned[t][2] + 1e-9)
-
+# The replay itself is run_demo.simulate_on_dynamic (a task never starts
+# before its planned start; see the notes there), and completion time is
+# run_demo.completion_time: last finish - start of the frame.
 
 def _queued(dag: TaskDAG, dyn: DynamicNetwork, sim: dict) -> int:
     """Tasks that waited in the replay because another task was running on
@@ -360,11 +258,11 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
 
     dag, network, dyn = tc['dag'], tc['network'], tc['dynamic_network']
     case_id = tc['name'].split(':')[0]
-    frame_start = dyn.timestamps[0]
+    fs = frame_start(dyn)
 
-    print(f"\n  Completion time = last finish - frame start (t={frame_start:g})")
+    print(f"\n  Completion time = last finish - frame start (t={fs:g})")
     print(f"\n  {'Configuration':<18} {'R C A':<6} {'Planned':>9} {'Actual':>9} "
-          f"{'Delay':>8} {'Delay %':>8} {'Late':>5} {'Lost':>7} {'Queued':>7}")
+          f"{'Delay':>17} {'Late':>5} {'Lost':>7} {'Queued':>7}")
     print(f"  {'-'*82}")
 
     planned_ct, actual_ct = {}, {}
@@ -373,22 +271,16 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
                       dynamic_net=dyn, is_dynamic=True,
                       dynamic_ranking=rank, dynamic_comm=comm, dynamic_avail=avail)
 
-        reasons = {}
-        sim, lost = simulate_execution(dag, dyn, sched, reasons)
+        reasons, st = {}, {}
+        sim = simulate_on_dynamic(dag, dyn, sched, reasons, st)
         _log_replay_failures(log, case_id, label, reasons)
 
-        plan_t = completion_time(sched, frame_start)
-        real_t = completion_time(sim, frame_start)
-        if real_t == INF or plan_t == INF:
-            delay, pct = "FAILED", ""
-        else:
-            delay = f"{real_t - plan_t:8.2f}"
-            pct   = f"{(real_t - plan_t) / plan_t * 100:+7.1f}%" if plan_t > 0 else "nan"
-        late   = _late_tasks(sched, sim) if sched else 0
+        plan_t = completion_time(sched, fs)
+        real_t = completion_time(sim, fs)
         queued = _queued(dag, dyn, sim) if sim else 0
         print(f"  {label:<18} {_flags(rank, comm, avail):<6} "
-              f"{_fmt(plan_t, 9)} {_fmt(real_t, 9)} {delay:>8} {pct:>8} "
-              f"{late:>5} {lost:>7.2f} {queued:>7}")
+              f"{_fmt(plan_t, 9)} {_fmt(real_t, 9)} {_delay(plan_t, real_t)} "
+              f"{st['late_tasks']:>5} {st['lost_work']:>7.2f} {queued:>7}")
         planned_ct[label], actual_ct[label] = plan_t, real_t
 
     best = min(actual_ct.values())
@@ -403,7 +295,9 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
     for label, *_ in CONFIGS[1:]:
         print(f"    {label:<18} {_improvement(static_t, actual_ct[label]):+7.2f}%")
 
-    summary_rows.append({'name': case_id, 'uptime': _mean_uptime(dyn, network),
+    summary_rows.append({'name': case_id,
+                         'uptime': _mean_uptime(dyn, network,
+                                                _uptime_horizon(dyn, *actual_ct.values())),
                          'planned': planned_ct, 'actual': actual_ct})
 
 

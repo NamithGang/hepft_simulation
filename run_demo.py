@@ -241,13 +241,26 @@ def _sequential_time(dag: TaskDAG) -> float:
     return sum(min(t.comp_costs.values()) for t in dag.nodes.values())
 
 
-def _mean_uptime(dynamic_net: DynamicNetwork, network: NetworkGraph) -> float:
+def _mean_uptime(dynamic_net: DynamicNetwork, network: NetworkGraph,
+                 horizon: float | None = None) -> float:
     """
     Mean of dynamic_net.proc_volatility() over the processors: the average
     length of an up-period. LOWER = MORE VOLATILE (processors flicker more).
+
+    horizon : end of the window to measure over. The runners pass the time
+              the workflow finished, so every case is measured over the
+              period it was actually running. None = up to the last snapshot
+              (inf if the network never changes).
     """
-    vals = [dynamic_net.proc_volatility(pid) for pid in network.processors]
+    vals = [dynamic_net.proc_volatility(pid, horizon) for pid in network.processors]
     return sum(vals) / len(vals) if vals else 0.0
+
+
+def _uptime_horizon(dynamic_net: DynamicNetwork, *completion_times: float):
+    """End of the volatility window: frame start + the longest finite
+    completion time among the schedules being compared (None if all failed)."""
+    finite = [c for c in completion_times if c != INF]
+    return frame_start(dynamic_net) + max(finite) if finite else None
 
 
 def _fmt(v: float, width: int = 10) -> str:
@@ -276,7 +289,6 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
 
     cp     = _cp_min(dag)
     t_seq  = _sequential_time(dag)
-    uptime = _mean_uptime(dyn, network)
 
     # ── planned schedules ──────────────────────────────────────────────
     print("\n  Planning schedules …")
@@ -315,6 +327,10 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
     ms_sim_hepftStatic  = completion_time(sim_hepftStatic,  fs)
     ms_sim_hepftDynamic = completion_time(sim_hepftDynamic, fs)
     ms_sim_reactive     = completion_time(sim_reactive,     fs)
+
+    # volatility over the time the workflows were actually running
+    uptime = _mean_uptime(dyn, network, _uptime_horizon(
+        dyn, ms_sim_heft, ms_sim_hepftStatic, ms_sim_hepftDynamic, ms_sim_reactive))
 
     # ── planned vs actual completion time ──────────────────────────────
     print(f"\n{'─'*76}")
@@ -380,7 +396,7 @@ def _run_case(tc: dict, log: IssueLog, summary_rows: list[dict]):
         speedup = t_seq / ms if ms > 0 else float('nan')
         print(f"  {name:<14} {slr:>8.4f}  {speedup:>9.4f}")
 
-    print(f"\n  Mean uptime per up-period (lower = more volatile) : {uptime:.2f}")
+    print(f"\n  Mean uptime per up-period while running (lower = more volatile) : {uptime:.2f}")
     for name, ms in [("HEPFT Static ", ms_sim_hepftStatic),
                      ("HEPFT Dynamic", ms_sim_hepftDynamic),
                      ("Reactive     ", ms_sim_reactive)]:
